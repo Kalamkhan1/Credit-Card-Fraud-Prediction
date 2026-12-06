@@ -1,0 +1,533 @@
+# experiments/exp_018_catboost_vs_spline_boost.py
+"""
+exp018 -- two candidate changes, each compared against its predecessor.
+
+COMPARISON 1   CatBoost depth=2 (4 leaves, native cats + TE)
+               vs  LightGBM num_leaves=4 (native cats + TE)      [exp013]
+
+COMPARISON 2   GLM boost on the SPLINE base
+               vs  GLM boost on the plain LR base                [exp014]
+
+For comparison 2 the base model's own OOF is recorded too, so you can see
+the boost gain before and after the change:
+
+    LR base      0.94511  ->  boosted 0.94785   (+0.00274)
+    spline base  0.94640  ->  boosted   ?       (+?)
+
+Then each candidate is tested as a 5th member of the existing stack.
+
+Writes:
+    data/processed/v2/oof_catboost_raw.npy
+    data/processed/v2/oof_glmboost_raw_spline.npy
+    data/processed/v2/test_*.npy  for both
+    submissions/exp018_best.csv   (only if a candidate clears the bar)
+"""
+
+import os
+import sys
+import json
+import time
+import gc
+
+import numpy as np
+import pandas as pd
+import lightgbm as lgb
+from scipy.special import expit
+from scipy.stats import spearmanr
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler, SplineTransformer
+from sklearn.metrics import roc_auc_score
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+from src.preprocessing import MEstimateTargetEncoder
+
+try:
+    from catboost import CatBoostClassifier
+    HAS_CATBOOST = True
+except ImportError:
+    HAS_CATBOOST = False
+
+# ============================================================
+# CONFIG
+# ============================================================
+BASE_DIR = os.path.join(os.path.dirname(__file__), '..')
+ART = os.path.join(BASE_DIR, 'data', 'processed', 'v2')
+SUB_DIR = os.path.join(BASE_DIR, 'submissions')
+TEST_CSV = os.path.join(BASE_DIR, 'data', 'raw', 'test.csv')
+os.makedirs(SUB_DIR, exist_ok=True)
+
+EXP = 'exp018'
+
+DESIGN_GROUPS = ['base', 'temporal', 'interactions', 'log', 'digits', 'counts']
+TE_MS = (5, 20, 100)
+
+EXISTING = ['glmboost_raw_lr', 'lgbm_raw', 'spline_raw', 'lr_raw']
+
+# predecessor of candidate 1
+PRED_LGBM = 'lgbm_raw'
+# predecessor of candidate 2
+PRED_BOOST = 'glmboost_raw_lr'
+
+# ---- CatBoost ----
+CB_PARAMS = dict(
+    iterations=1000,
+    depth=3,                  # 4 leaves, the analog of num_leaves=4
+    learning_rate=0.05,
+    l2_leaf_reg=3.0,
+    loss_function='Logloss',
+    random_seed=42,
+    verbose=0,
+    thread_count=-1,
+    allow_writing_files=False,
+    bootstrap_type='Bernoulli',
+    subsample=0.9,
+    rsm=0.9,
+)
+
+# ---- GLM boost ----
+LR_PARAMS = dict(C=0.1, class_weight='balanced', solver='lbfgs',
+                 max_iter=500, tol=1e-4, random_state=42)
+BOOST_PARAMS = dict(
+    n_estimators=500, num_leaves=4, max_depth=3, learning_rate=0.05,
+    min_child_samples=100, subsample=0.8, subsample_freq=1,
+    colsample_bytree=0.8, reg_lambda=1.0, random_state=42, verbose=-1,
+)
+SPLINE_CANDIDATES = [
+    'amount_usd', 'account_balance_usd', 'hours_since_last_txn',
+    'velocity_score', 'distance_from_home_km',
+    'merchant_risk_score', 'customer_age', 'card_age_months',
+]
+SPLINE_MIN_UNIQUE = 50
+SPLINE_KWARGS = dict(n_knots=8, degree=3, knots='quantile',
+                     extrapolation='linear', include_bias=False)
+
+STACK_PARAMS = dict(C=1.0, class_weight='balanced', solver='lbfgs',
+                    max_iter=1000, tol=1e-4, random_state=42)
+LOGIT_CLIP = 1e-6
+
+MIN_STACK_DELTA = 0.0002     # below this, keep the existing submission
+
+# ============================================================
+# 1. LOAD
+# ============================================================
+print("=" * 70)
+print(f"  {EXP} -- CATBOOST vs LGBM  |  SPLINE-BOOST vs LR-BOOST")
+print("=" * 70)
+
+if not HAS_CATBOOST:
+    raise ImportError("catboost not installed. Run: python -m pip install catboost")
+
+with open(os.path.join(ART, 'meta.json')) as f:
+    meta = json.load(f)
+
+GROUPS = meta['groups']
+CAT = meta['cat_cols']
+KEY_COLS = meta['key_cols']
+
+
+def select(*names):
+    cols = []
+    for n in names:
+        cols.extend(GROUPS[n])
+    return cols
+
+
+NUM_COLS = [c for c in select(*DESIGN_GROUPS) if c not in CAT]
+
+df_clean = pd.read_parquet(os.path.join(ART, 'fe_train.parquet'))
+df_test = pd.read_parquet(os.path.join(ART, 'fe_test.parquet'))
+y = np.load(os.path.join(ART, 'y_clean.npy')).astype(np.int8)
+folds = np.load(os.path.join(ART, 'folds.npy'), allow_pickle=True)
+test_ids = pd.read_csv(TEST_CSV, usecols=['id'])['id'].to_numpy()
+
+n_clean, n_test = len(df_clean), len(df_test)
+
+SPLINE_COLS = [c for c in SPLINE_CANDIDATES
+               if c in df_clean.columns
+               and df_clean[c].nunique() >= SPLINE_MIN_UNIQUE]
+
+print(f"  clean: {df_clean.shape}   test: {df_test.shape}")
+print(f"  numeric: {len(NUM_COLS)}  cats: {len(CAT)}  keys: {len(KEY_COLS)}")
+print(f"  spline cols ({len(SPLINE_COLS)}): {SPLINE_COLS}")
+
+existing_oof, existing_fa = {}, {}
+for m in EXISTING:
+    po = os.path.join(ART, f'oof_{m}.npy')
+    pf = os.path.join(ART, f'foldauc_{m}.npy')
+    if os.path.exists(po):
+        existing_oof[m] = np.load(po)
+        existing_fa[m] = np.load(pf) if os.path.exists(pf) else None
+    else:
+        print(f"  WARNING: oof_{m}.npy missing")
+
+for m in (PRED_LGBM, PRED_BOOST):
+    if m not in existing_oof:
+        raise FileNotFoundError(f"predecessor {m} not found -- run its exp first")
+
+assert len(df_clean) == len(y), "fe_train and y_clean disagree"
+assert len(df_test) == len(test_ids), "fe_test and test.csv disagree"
+
+# ============================================================
+# 2. FOLD-INDEPENDENT DESIGNS
+# ============================================================
+print(f"\n{'=' * 70}")
+print("  DESIGNS")
+print(f"{'=' * 70}")
+
+frames = [df_clean, df_test]
+
+cat_all = pd.concat([f[CAT] for f in frames], axis=0, ignore_index=True)
+oh_all = pd.get_dummies(cat_all.astype('category'), dtype=np.int8)
+oh_clean = oh_all.iloc[:n_clean].reset_index(drop=True)
+oh_test = oh_all.iloc[n_clean:].reset_index(drop=True)
+
+Xb_gb_clean = pd.concat([df_clean[NUM_COLS], oh_clean], axis=1) \
+                .to_numpy(dtype=np.float32)
+Xb_gb_test = pd.concat([df_test[NUM_COLS], oh_test], axis=1) \
+               .to_numpy(dtype=np.float32)
+
+CAT_DTYPES = {
+    c: pd.CategoricalDtype(categories=pd.Index(cat_all[c].dropna().unique()))
+    for c in CAT
+}
+
+
+def cat_frame(df):
+    out = df[NUM_COLS].copy()
+    for c in CAT:
+        out[c] = df[c].astype(CAT_DTYPES[c]).astype(str)
+    return out
+
+
+Xcb_clean = cat_frame(df_clean)
+Xcb_test = cat_frame(df_test)
+
+SP_CLEAN = df_clean[SPLINE_COLS].to_numpy(dtype=np.float64)
+SP_TEST = df_test[SPLINE_COLS].to_numpy(dtype=np.float64)
+
+print(f"  one-hot design: {Xb_gb_clean.shape}")
+print(f"  native-cat design: {Xcb_clean.shape}")
+print(f"  spline inputs: {SP_CLEAN.shape}")
+
+del oh_all, oh_clean, oh_test, cat_all
+gc.collect()
+
+# ============================================================
+# 3. CROSS VALIDATION
+# ============================================================
+print(f"\n{'=' * 70}")
+print(f"  {len(folds)}-FOLD CV")
+print(f"{'=' * 70}")
+
+oof_cb = np.zeros(n_clean, dtype=np.float32)      # catboost
+oof_gbs = np.zeros(n_clean, dtype=np.float32)     # glm boost, spline base
+base_spline_oof = np.zeros(n_clean, dtype=np.float32)   # spline GLM itself
+
+test_cb = np.zeros(n_test, dtype=np.float64)
+test_gbs = np.zeros(n_test, dtype=np.float64)
+
+fa_cb, fa_gbs, fa_spline_base = [], [], []
+tree_stats = []
+
+t_cv = time.time()
+
+for k, (tr, va) in enumerate(folds):
+    t0 = time.time()
+    y_tr = y[tr]
+
+    # ---- shared target encoding, fit on this fold's training rows ----
+    enc = MEstimateTargetEncoder(ms=TE_MS, n_inner=5, seed=42)
+    te_tr_df = enc.fit_transform(
+        df_clean.iloc[tr][KEY_COLS].reset_index(drop=True), y_tr)
+    te_va_df = enc.transform(
+        df_clean.iloc[va][KEY_COLS].reset_index(drop=True))
+    te_te_df = enc.transform(df_test[KEY_COLS].reset_index(drop=True))
+    del enc
+    gc.collect()
+
+    # ============================================================
+    # CANDIDATE 1 -- CatBoost, depth 2, native categoricals
+    # ============================================================
+    ta = time.time()
+    Xa_tr = pd.concat([Xcb_clean.iloc[tr].reset_index(drop=True), te_tr_df],
+                      axis=1)
+    Xa_va = pd.concat([Xcb_clean.iloc[va].reset_index(drop=True), te_va_df],
+                      axis=1)
+    Xa_te = pd.concat([Xcb_test, te_te_df], axis=1)
+
+    cb = CatBoostClassifier(cat_features=CAT, **CB_PARAMS)
+    cb.fit(Xa_tr, y_tr)
+
+    p_va = cb.predict_proba(Xa_va)[:, 1]
+    p_te = cb.predict_proba(Xa_te)[:, 1]
+
+    oof_cb[va] = p_va
+    test_cb += p_te / len(folds)
+    auc_cb = float(roc_auc_score(y[va], p_va))
+    fa_cb.append(auc_cb)
+    t_cb = time.time() - ta
+
+    del Xa_tr, Xa_va, Xa_te, cb
+    gc.collect()
+
+    # ============================================================
+    # CANDIDATE 2 -- 4-leaf LGBM from the SPLINE GLM's logit
+    # ============================================================
+    tb = time.time()
+    spl = SplineTransformer(**SPLINE_KWARGS)
+    spl.fit(SP_CLEAN[tr])
+    S_tr = spl.transform(SP_CLEAN[tr]).astype(np.float32)
+    S_va = spl.transform(SP_CLEAN[va]).astype(np.float32)
+    S_te = spl.transform(SP_TEST).astype(np.float32)
+    del spl
+
+    Xb_tr = np.hstack([Xb_gb_clean[tr], S_tr,
+                       te_tr_df.to_numpy(dtype=np.float32)])
+    Xb_va = np.hstack([Xb_gb_clean[va], S_va,
+                       te_va_df.to_numpy(dtype=np.float32)])
+    Xb_te = np.hstack([Xb_gb_test, S_te,
+                       te_te_df.to_numpy(dtype=np.float32)])
+    del S_tr, S_va, S_te
+
+    sc = StandardScaler()
+    Xt = sc.fit_transform(Xb_tr)
+    Xv = sc.transform(Xb_va)
+    Xs = sc.transform(Xb_te)
+
+    base = LogisticRegression(**LR_PARAMS)
+    base.fit(Xt, y_tr)
+    logit_tr = base.decision_function(Xt)
+    logit_va = base.decision_function(Xv)
+    logit_te = base.decision_function(Xs)
+
+    base_spline_oof[va] = expit(logit_va)
+    fa_spline_base.append(float(roc_auc_score(y[va], base_spline_oof[va])))
+
+    booster = lgb.LGBMClassifier(**BOOST_PARAMS)
+    booster.fit(Xt, y_tr, init_score=logit_tr)
+
+    raw_va = booster.booster_.predict(Xv, raw_score=True)
+    raw_te = booster.booster_.predict(Xs, raw_score=True)
+
+    p_va = expit(logit_va + raw_va)
+    p_te = expit(logit_te + raw_te)
+
+    oof_gbs[va] = p_va
+    test_gbs += p_te / len(folds)
+    auc_gbs = float(roc_auc_score(y[va], p_va))
+    fa_gbs.append(auc_gbs)
+    tree_stats.append(float(raw_va.std()))
+    t_gb = time.time() - tb
+
+    print(f"  fold {k}: catboost={auc_cb:.5f} [{t_cb:.0f}s]   "
+          f"splinebase={fa_spline_base[-1]:.5f} -> boost={auc_gbs:.5f} "
+          f"[{t_gb:.0f}s]")
+
+    del Xb_tr, Xb_va, Xb_te, Xt, Xv, Xs, base, booster
+    del te_tr_df, te_va_df, te_te_df
+    gc.collect()
+
+oof_cb_auc = float(roc_auc_score(y, oof_cb))
+oof_gbs_auc = float(roc_auc_score(y, oof_gbs))
+spline_base_auc = float(roc_auc_score(y, base_spline_oof))
+
+fa_cb = np.array(fa_cb)
+fa_gbs = np.array(fa_gbs)
+fa_spline_base = np.array(fa_spline_base)
+
+print(f"\n  CV time: {time.time() - t_cv:.0f}s")
+
+# ============================================================
+# 4. COMPARISON 1 -- CatBoost vs LightGBM
+# ============================================================
+print(f"\n{'=' * 70}")
+print("  COMPARISON 1 -- CatBoost depth=2  vs  LightGBM num_leaves=4")
+print("                  both with native categoricals + TE")
+print(f"{'=' * 70}")
+
+fa_lgbm = existing_fa[PRED_LGBM]
+print(f"  {'fold':<6}{'lgbm':>10}{'catboost':>10}{'delta':>10}")
+n1 = 0
+for k in range(len(folds)):
+    d = fa_cb[k] - fa_lgbm[k]
+    n1 += int(d > 0)
+    print(f"  {k:<6}{fa_lgbm[k]:>10.5f}{fa_cb[k]:>10.5f}{d:>+10.5f}")
+print(f"\n  OOF   {existing_oof[PRED_LGBM].shape[0] and '':<4}"
+      f"{roc_auc_score(y, existing_oof[PRED_LGBM]):>10.5f}"
+      f"{oof_cb_auc:>10.5f}"
+      f"{oof_cb_auc - roc_auc_score(y, existing_oof[PRED_LGBM]):>+10.5f}")
+print(f"  folds where catboost is better: {n1}/{len(folds)}")
+
+# ============================================================
+# 5. COMPARISON 2 -- GLM boost, LR base vs spline base
+# ============================================================
+print(f"\n{'=' * 70}")
+print("  COMPARISON 2 -- GLM boost: base model before and after")
+print(f"{'=' * 70}")
+
+lr_base_auc = float(roc_auc_score(y, existing_oof['lr_raw']))
+gb_lr_auc = float(roc_auc_score(y, existing_oof[PRED_BOOST]))
+
+print(f"  {'base':<16}{'base OOF':>11}{'boosted OOF':>13}{'boost gain':>13}")
+print(f"  {'LR base':<16}{lr_base_auc:>11.5f}{gb_lr_auc:>13.5f}"
+      f"{gb_lr_auc - lr_base_auc:>+13.5f}")
+print(f"  {'spline base':<16}{spline_base_auc:>11.5f}{oof_gbs_auc:>13.5f}"
+      f"{oof_gbs_auc - spline_base_auc:>+13.5f}")
+
+print(f"\n  head-to-head, boosted vs boosted")
+fa_gblr = existing_fa[PRED_BOOST]
+print(f"  {'fold':<6}{'gb_lr':>10}{'gb_spline':>12}{'delta':>10}")
+n2 = 0
+for k in range(len(folds)):
+    d = fa_gbs[k] - fa_gblr[k]
+    n2 += int(d > 0)
+    print(f"  {k:<6}{fa_gblr[k]:>10.5f}{fa_gbs[k]:>12.5f}{d:>+10.5f}")
+print(f"\n  OOF   {gb_lr_auc:>10.5f}{oof_gbs_auc:>12.5f}"
+      f"{oof_gbs_auc - gb_lr_auc:>+10.5f}")
+print(f"  folds where spline base is better: {n2}/{len(folds)}")
+print(f"  mean tree std: {np.mean(tree_stats):.4f}  "
+      f"(near zero = spline left the trees nothing)")
+
+# ============================================================
+# 6. CORRELATION + STACK DELTA
+# ============================================================
+def to_logit(p):
+    p = np.clip(p.astype(np.float64), LOGIT_CLIP, 1.0 - LOGIT_CLIP)
+    return np.log(p / (1.0 - p))
+
+
+def stack_cv(member_oofs, member_tests=None):
+    X = np.column_stack([to_logit(o) for o in member_oofs])
+    Xt_all = (np.column_stack([to_logit(t) for t in member_tests])
+              if member_tests is not None else None)
+    oof = np.zeros(n_clean, dtype=np.float64)
+    tp = np.zeros(n_test, dtype=np.float64) if Xt_all is not None else None
+    fold_auc = []
+    for k, (tr, va) in enumerate(folds):
+        sc = StandardScaler()
+        A = sc.fit_transform(X[tr])
+        B = sc.transform(X[va])
+        st = LogisticRegression(**STACK_PARAMS)
+        st.fit(A, y[tr])
+        oof[va] = st.predict_proba(B)[:, 1]
+        fold_auc.append(float(roc_auc_score(y[va], oof[va])))
+        if Xt_all is not None:
+            tp += st.predict_proba(sc.transform(Xt_all))[:, 1] / len(folds)
+    return oof, tp, np.array(fold_auc)
+
+
+print(f"\n{'=' * 70}")
+print("  CORRELATION WITH EXISTING MEMBERS")
+print(f"{'=' * 70}")
+print(f"  {'member':<22}{'catboost':>12}{'gb_spline':>12}")
+for m, o in existing_oof.items():
+    print(f"  {m:<22}{spearmanr(o, oof_cb).statistic:>12.4f}"
+          f"{spearmanr(o, oof_gbs).statistic:>12.4f}")
+
+print(f"\n{'=' * 70}")
+print("  STACK DELTA")
+print(f"{'=' * 70}")
+
+base_names = list(existing_oof)
+base_oofs = [existing_oof[m] for m in base_names]
+base_tests = []
+for m in base_names:
+    p = os.path.join(ART, f'test_{m}.npy')
+    base_tests.append(np.load(p) if os.path.exists(p) else None)
+
+s_oof, _, s_fa = stack_cv(base_oofs)
+s_auc = float(roc_auc_score(y, s_oof))
+print(f"\n  base stack ({len(base_names)} members): OOF={s_auc:.5f}")
+
+results = {}
+for label, cand_oof, cand_test in [
+        ('A_catboost', oof_cb, test_cb),
+        ('B_splineboost', oof_gbs, test_gbs)]:
+    c_oof, c_test, c_fa = stack_cv(base_oofs + [cand_oof],
+                                   base_tests + [cand_test])
+    c_auc = float(roc_auc_score(y, c_oof))
+    n_better = int((c_fa > s_fa).sum())
+    print(f"  + {label:<15} OOF={c_auc:.5f}  "
+          f"({c_auc - s_auc:+.5f} vs base)  folds better={n_better}/5")
+    results[label] = {'stack_auc': c_auc, 'delta': c_auc - s_auc,
+                      'folds_better': n_better, 'test': c_test}
+# ---- both candidates together: the real question ----
+both_oof, both_test, both_fa = stack_cv(
+    base_oofs + [oof_gbs, oof_cb],
+    base_tests + [test_gbs, test_cb])
+both_auc = float(roc_auc_score(y, both_oof))
+n_both = int((both_fa > s_fa).sum())
+print(f"  + {'BOTH':<15} OOF={both_auc:.5f}  "
+      f"({both_auc - s_auc:+.5f} vs base)  folds better={n_both}/5")
+results['C_both'] = {'stack_auc': both_auc, 'delta': both_auc - s_auc,
+                     'folds_better': n_both, 'test': both_test}
+
+b_only = results['B_splineboost']['stack_auc']
+print(f"\n  CatBoost on top of the spline boost: "
+      f"{both_auc - b_only:+.5f}   <- the number that decides")
+
+# ============================================================
+# 7. DECISION
+# ============================================================
+print(f"\n{'=' * 70}")
+print("  DECISION")
+print(f"{'=' * 70}")
+
+best = None
+for label, r in results.items():
+    ok = r['delta'] >= MIN_STACK_DELTA and r['folds_better'] >= 4
+    print(f"  {label:<15} stack_delta={r['delta']:+.5f}  "
+          f"folds={r['folds_better']}/5  {'ADOPT' if ok else 'reject'}")
+    if ok and (best is None or r['delta'] > results[best]['delta']):
+        best = label
+
+if best is None:
+    print(f"\n  neither candidate clears +{MIN_STACK_DELTA:.4f} with 4/5 folds.")
+    print("  KEEP YOUR EXISTING SUBMISSION (exp016_stack_all.csv, LB 0.94946).")
+    print("  No new submission written.")
+else:
+    sub_path = os.path.join(SUB_DIR, f'{EXP}_best.csv')
+    pd.DataFrame({'id': test_ids,
+                  'is_fraud': results[best]['test']}).to_csv(sub_path,
+                                                             index=False)
+    print(f"\n  WINNER: {best}")
+    print(f"  {sub_path}")
+    print(f"  = existing stack + {best}")
+
+# ============================================================
+# 8. SAVE
+# ============================================================
+np.save(os.path.join(ART, 'oof_catboost_raw.npy'), oof_cb)
+np.save(os.path.join(ART, 'test_catboost_raw.npy'), test_cb.astype(np.float32))
+np.save(os.path.join(ART, 'foldauc_catboost_raw.npy'), fa_cb)
+
+np.save(os.path.join(ART, 'oof_glmboost_raw_spline.npy'), oof_gbs)
+np.save(os.path.join(ART, 'test_glmboost_raw_spline.npy'),
+        test_gbs.astype(np.float32))
+np.save(os.path.join(ART, 'foldauc_glmboost_raw_spline.npy'), fa_gbs)
+
+report = {
+    'comparison_1_catboost_vs_lgbm': {
+        'lgbm_oof': float(roc_auc_score(y, existing_oof[PRED_LGBM])),
+        'catboost_oof': oof_cb_auc,
+        'delta': oof_cb_auc - float(roc_auc_score(y, existing_oof[PRED_LGBM])),
+        'folds_better': n1,
+    },
+    'comparison_2_boost_base': {
+        'lr_base': lr_base_auc, 'gb_lr_base': gb_lr_auc,
+        'spline_base': spline_base_auc, 'gb_spline_base': oof_gbs_auc,
+        'boost_gain_lr': gb_lr_auc - lr_base_auc,
+        'boost_gain_spline': oof_gbs_auc - spline_base_auc,
+        'folds_better': n2,
+        'mean_tree_std': float(np.mean(tree_stats)),
+    },
+    'base_stack_auc': s_auc,
+    'stack_results': {k: {kk: vv for kk, vv in v.items() if kk != 'test'}
+                      for k, v in results.items()},
+    'winner': best,
+}
+with open(os.path.join(ART, 'exp018_report.json'), 'w') as f:
+    json.dump(report, f, indent=2)
+
+print(f"\n  exp018_report.json")
+print("=" * 70)
